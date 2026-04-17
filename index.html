@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLM 할루시네이션 분석 대시보드</title>
+    <style>
+        body { font-family: 'Pretendard', sans-serif; max-width: 900px; margin: 40px auto; padding: 20px; color: #333; background-color: #fcfcfc; }
+        h2 { border-bottom: 2px solid #007bff; padding-bottom: 10px; }
+        .input-group { margin-bottom: 20px; }
+        textarea { width: 100%; padding: 15px; font-size: 16px; border-radius: 8px; border: 1px solid #ddd; box-sizing: border-box; }
+        button { margin-top: 10px; padding: 12px 24px; font-size: 16px; background-color: #007bff; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; }
+        button:disabled { background-color: #ccc; }
+
+        .dashboard { display: flex; justify-content: space-between; align-items: center; background: #f1f3f5; padding: 15px 20px; border-radius: 8px; margin-bottom: 20px; }
+        .stats-group { display: flex; gap: 20px; }
+        .stat-box { background: white; padding: 8px 15px; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); text-align: center; min-width: 100px; }
+        .stat-value { font-size: 18px; font-weight: bold; color: #007bff; }
+        .stat-max { color: #dc3545; }
+
+        #outputArea { padding: 25px; min-height: 200px; background-color: #fff; border-radius: 12px; border: 1px solid #dee2e6; font-size: 19px; line-height: 1.6; }
+        .token { 
+            display: inline-block; padding: 0 1px; border-radius: 4px; position: relative; 
+            cursor: pointer; white-space: pre-wrap; transition: background-color 0.3s ease;
+        }
+        .token:hover { outline: 2px solid #333; z-index: 10; }
+        .tooltip {
+            visibility: hidden; width: 220px; background-color: #212529; color: #fff;
+            border-radius: 8px; padding: 12px; position: absolute; z-index: 100; bottom: 130%; left: 50%;
+            transform: translateX(-50%); opacity: 0; transition: opacity 0.2s; font-size: 13px; pointer-events: none;
+        }
+        .token:hover .tooltip { visibility: visible; opacity: 1; }
+        .tt-header { font-weight: bold; border-bottom: 1px solid #495057; padding-bottom: 5px; margin-bottom: 5px; display: flex; justify-content: space-between; }
+        .tt-row { display: flex; justify-content: space-between; margin-bottom: 3px; }
+    </style>
+</head>
+<body>
+
+    <h2>🧠 LLM 실시간 할루시네이션 분석 대시보드</h2>
+    <p>모델 생성 과정의 <strong>섀넌 엔트로피</strong>를 추적하며, <strong>EMA 필터</strong>를 통해 문법적 노이즈를 제거합니다.</p>
+
+    <div class="input-group">
+        <textarea id="promptInput" rows="3">세계에서 가장 영토가 넓은 나라는?</textarea>
+        <button id="generateBtn">답변 생성 및 분석 시작</button>
+    </div>
+
+    <div class="dashboard">
+        <div class="slider-group">
+            <label>⚠️ 위험 임계값: </label>
+            <input type="range" id="thresholdSlider" min="0.1" max="2.0" step="0.1" value="0.8">
+            <span id="thresholdValue">0.8</span>
+        </div>
+        <div class="stats-group">
+            <div class="stat-box">평균 엔트로피 <div class="stat-value" id="avgEntropy">0.00</div></div>
+            <div class="stat-box">최대 엔트로피 <div class="stat-value stat-max" id="maxEntropy">0.00</div></div>
+        </div>
+    </div>
+
+    <div id="outputArea"></div>
+
+    <script>
+        let totalEntropy = 0, tokenCount = 0, currentMaxEntropy = 0;
+        let previousEma = 0; // 이전 EMA 값 저장
+        const EMA_ALPHA = 0.6; // EMA 가중치 (0~1, 낮을수록 스무딩 강함)
+        
+        // 무시할 조사 및 문법적 단어 (Heuristic Stopwords)
+        const ignoreWords = ['은', '는', '이', '가', '에', '에서', '의', '로', '으로', '과', '와', '다', '입니다', '합니다', '세', '계', '.', ',', '?'];
+
+        const slider = document.getElementById('thresholdSlider');
+        const thresholdDisplay = document.getElementById('thresholdValue');
+
+        slider.addEventListener('input', (e) => {
+            const val = parseFloat(e.target.value);
+            thresholdDisplay.innerText = val.toFixed(1);
+            updateStyles(val);
+        });
+
+        function updateStyles(threshold) {
+            document.querySelectorAll('.token').forEach(span => {
+                const emaEntropy = parseFloat(span.dataset.ema);
+                const rawToken = span.innerText.trim();
+
+                // 조건 1: 노이즈 단어 무시
+                // 조건 2: EMA 스무딩 결과가 임계값을 넘을 때만 하이라이팅
+                if (!ignoreWords.includes(rawToken) && emaEntropy >= threshold) {
+                    span.style.backgroundColor = `rgba(220, 53, 69, ${Math.min((emaEntropy - threshold) * 0.5 + 0.3, 0.85)})`;
+                    span.style.color = '#fff';
+                    span.style.fontWeight = 'bold';
+                } else {
+                    span.style.backgroundColor = 'transparent';
+                    span.style.color = '#333';
+                    span.style.fontWeight = 'normal';
+                }
+            });
+        }
+
+        document.getElementById('generateBtn').addEventListener('click', async () => {
+            const prompt = document.getElementById('promptInput').value;
+            const outputArea = document.getElementById('outputArea');
+            const btn = document.getElementById('generateBtn');
+            
+            outputArea.innerHTML = ''; 
+            totalEntropy = 0; tokenCount = 0; currentMaxEntropy = 0; previousEma = 0;
+            btn.disabled = true;
+
+            try {
+                const response = await fetch('/api/generate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ prompt: prompt })
+                });
+
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+
+                    const chunk = decoder.decode(value);
+                    const lines = chunk.split('\n');
+                    
+                    for (const line of lines) {
+                        if (line.startsWith('data: ')) {
+                            try {
+                                const data = JSON.parse(line.replace('data: ', ''));
+                                
+                                // 💡 EMA(지수 이동 평균) 계산
+                                const currentEma = (EMA_ALPHA * data.entropy) + ((1 - EMA_ALPHA) * previousEma);
+                                previousEma = currentEma;
+
+                                tokenCount++;
+                                totalEntropy += data.entropy;
+                                if(data.entropy > currentMaxEntropy) currentMaxEntropy = data.entropy;
+                                
+                                document.getElementById('avgEntropy').innerText = (totalEntropy / tokenCount).toFixed(2);
+                                document.getElementById('maxEntropy').innerText = currentMaxEntropy.toFixed(2);
+
+                                const span = document.createElement('span');
+                                span.className = 'token';
+                                span.innerText = data.token;
+                                span.dataset.entropy = data.entropy; // 원본 엔트로피
+                                span.dataset.ema = currentEma;       // 스무딩된 엔트로피
+
+                                const tooltip = document.createElement('div');
+                                tooltip.className = 'tooltip';
+                                let altHtml = data.alternatives.map(a => `<div class="tt-row"><span>${a.token}</span><span>${a.prob}%</span></div>`).join('');
+                                tooltip.innerHTML = `
+                                    <div class="tt-header"><span>Raw Entropy</span><span>${data.entropy.toFixed(3)}</span></div>
+                                    <div class="tt-header" style="border-bottom: 1px solid #666;"><span>EMA (Filtered)</span><span style="color:#f39c12;">${currentEma.toFixed(3)}</span></div>
+                                    ${altHtml}
+                                `;
+                                
+                                span.appendChild(tooltip);
+                                outputArea.appendChild(span);
+                                updateStyles(parseFloat(slider.value));
+                            } catch(e) {}
+                        }
+                    }
+                }
+            } catch (error) {
+                outputArea.innerHTML = '<span style="color:red;">서버 연결 실패</span>';
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
